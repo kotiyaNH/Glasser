@@ -133,6 +133,7 @@ struct PreferenceRestoreResult {
 final class PreferenceStore {
     static let shared = PreferenceStore()
 
+    private let lock = NSRecursiveLock()
     private let paddingKey = "laraPrefsPadding"
     private let backupFolderName = "LaraPreferenceBackups"
 
@@ -348,6 +349,8 @@ final class PreferenceStore {
         mgr: laramgr,
         saveOriginals: Bool
     ) -> PreferenceWriteResult {
+        lock.lock()
+        defer { lock.unlock() }
         guard !changes.isEmpty else { return PreferenceWriteResult(ok: true, message: "no changes") }
 
         flushPreferencesDaemon(for: domain)
@@ -447,6 +450,34 @@ final class PreferenceStore {
     }
 
     // MARK: - Restore
+
+    /// Restore only the named keys from the per-domain snapshots, leaving
+    /// other tweaks' backed-up keys untouched. Keys with no snapshot are
+    /// removed (back to the system default).
+    func restore(keys: [String], domains: Set<PrefDomain>, mgr: laramgr) -> PreferenceRestoreResult {
+        lock.lock()
+        defer { lock.unlock() }
+        var failures: [String] = []
+        var touched = Set<PrefDomain>()
+        for domain in domains.sorted(by: { $0.rawValue < $1.rawValue }) {
+            let saved = loadSnapshot(for: domain)
+            var changes: [String: Any?] = [:]
+            for key in keys {
+                changes.updateValue(saved[key]?.first, forKey: key)
+            }
+            let result = write(changes: changes, to: domain, mgr: mgr, saveOriginals: false)
+            if result.ok {
+                touched.insert(domain)
+            } else {
+                failures.append("\(domain.rawValue): \(result.message)")
+            }
+        }
+        return PreferenceRestoreResult(
+            ok: failures.isEmpty,
+            message: failures.isEmpty ? "Original preferences restored." : failures.joined(separator: "\n"),
+            touchedDomains: touched
+        )
+    }
 
     func restore(domains: Set<PrefDomain>, mgr: laramgr) -> PreferenceRestoreResult {
         var failures: [String] = []

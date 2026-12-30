@@ -140,7 +140,7 @@ struct lara: App {
 
                 SantanderView(startPath: "/")
                     .tabItem {
-                        Label("System Files", systemImage: "folder.fill")
+                        Label(L("System Files"), systemImage: "folder.fill")
                     }
                     .tag(taboptions.files)
             }

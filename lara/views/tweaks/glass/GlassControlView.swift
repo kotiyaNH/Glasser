@@ -63,22 +63,30 @@ struct GlassControlConfig: Equatable {
         blur = Self.pct(g["blur"], 100)
         transparency = Self.pct(g["transparency"], 100)
         dimming = Self.pct(g["dimming"], 0)
-        reflections = (g["reflections"] as? Bool) ?? true
-        refraction = (g["refraction"] as? Bool) ?? true
-        borders = (g["borders"] as? Bool) ?? true
-        dockDisabler = (dictionary["dockDisabler"] as? Bool) ?? false
-        let saved = dictionary["elements"] as? [String: [String: Any]] ?? [:]
+        reflections = Self.flag(g["reflections"], true)
+        refraction = Self.flag(g["refraction"], true)
+        borders = Self.flag(g["borders"], true)
+        dockDisabler = Self.flag(dictionary["dockDisabler"], false)
+        // Per-element tolerance: one malformed element must not discard
+        // the rest of the saved config.
+        let saved = dictionary["elements"] as? [String: Any] ?? [:]
         elements = Self.defaultElements.map { base in
             var e = base
-            if let c = saved[base.id] {
-                if let v = c["included"] as? Bool { e.included = v }
-                if let v = c["custom"] as? Bool { e.custom = v }
+            if let c = saved[base.id] as? [String: Any] {
+                e.included = Self.flag(c["included"], e.included)
+                e.custom = Self.flag(c["custom"], e.custom)
                 e.blur = Self.pct(c["blur"], e.blur)
                 e.transparency = Self.pct(c["transparency"], e.transparency)
                 e.dimming = Self.pct(c["dimming"], e.dimming)
             }
             return e
         }
+    }
+
+    static func flag(_ v: Any?, _ fallback: Bool) -> Bool {
+        if let b = v as? Bool { return b }
+        if let n = v as? NSNumber { return n.boolValue }
+        return fallback
     }
 
     static func pct(_ v: Any?, _ fallback: Double) -> Double {
@@ -240,6 +248,9 @@ extension GlassControlConfig {
 
 // MARK: - View
 
+/// Claude Duet orange-line accent (terracotta #D97757), single accent color.
+private let glasserAccent = Color(red: 0.851, green: 0.467, blue: 0.341)
+
 struct GlassControlView: View {
     @ObservedObject var mgr: laramgr
     @State private var config = GlassControlConfig()
@@ -247,70 +258,77 @@ struct GlassControlView: View {
     @State private var status = ""
     @State private var loaded = false
     @State private var fetchingProfile = false
+    @State private var profileFetchFailed = false
+    @State private var showLogs = false
+    @State private var applyGeneration = 0
+    @State private var watchdog: DispatchWorkItem?
+    @AppStorage("GlasserDockClassicHintShown") private var dockClassicHintShown = false
 
     var body: some View {
         List {
+            headerSection
             setupSection
 
-            Section(header: HeaderLabel(text: "Apply", icon: "checkmark"),
-                    footer: Text("Glass recipes are applied to SpringBoard in memory and last until respring. The Glass style switches (Reflections, Refraction, Borders) and Dock classic-bar switch are saved to preferences; Reset to Defaults removes them. Only included elements are edited.")) {
-                CyanideHomeRunButton(title: "Apply Glass Control", systemImage: "paintbrush",
-                                     disabled: !mgr.rcready || running, running: running) {
-                    apply(reset: false)
-                }
-                Button {
-                    apply(reset: true)
-                } label: {
-                    Label(L("Reset to Defaults"), systemImage: "arrow.counterclockwise")
-                }
-                .disabled(running)
-                Button {
-                    mgr.respring()
-                } label: {
-                    Label(L("Respring"), systemImage: "arrow.clockwise")
-                }
-                .disabled(!mgr.dsready)
-                if !status.isEmpty {
-                    Text(status)
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                        .textSelection(.enabled)
-                }
-            }
-
-            Section(header: HeaderLabel(text: "Preview", icon: "eye")) {
+            Section(header: HeaderLabel(text: "Preview", icon: "eye"),
+                    footer: Text("Preview is approximate; refraction is not shown.")) {
                 GlassLivePreview(config: config)
                     .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
             }
 
             Section(header: HeaderLabel(text: "Presets", icon: "wand.and.stars"),
-                    footer: Text("Presets only fill in the controls below — tap Apply Glass Control to use one. Stock restores Apple's recipes and removes the Glass preference keys.")) {
-                ForEach(GlassPresetID.allCases) { preset in
-                    Button {
-                        config.apply(preset)
-                        status = String(format: L("Preset selected: %@. Tap Apply Glass Control."), L(preset.title))
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: preset.icon)
-                                .frame(width: 24)
-                                .foregroundColor(.accentColor)
-                            VStack(alignment: .leading, spacing: 2) {
+                    footer: Text("Presets only fill in the controls below. Tap Apply to use one.")) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8),
+                                    GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                    ForEach(GlassPresetID.allCases) { preset in
+                        Button {
+                            config.apply(preset)
+                            status = String(format: L("Preset selected: %@. Tap Apply Glass Control."), L(preset.title))
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: preset.icon)
+                                        .foregroundColor(glasserAccent)
+                                    Spacer()
+                                    if isPresetActive(preset) {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundColor(glasserAccent)
+                                    }
+                                }
                                 Text(L(preset.title))
+                                    .font(.subheadline.weight(.semibold))
                                     .foregroundColor(.primary)
+                                    .lineLimit(1)
                                 Text(L(preset.blurb))
                                     .font(.caption)
                                     .foregroundColor(.secondary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
                             }
+                            .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
+                            .padding(12)
+                            .background(isPresetActive(preset)
+                                        ? glasserAccent.opacity(0.10)
+                                        : Color(.secondarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(isPresetActive(preset)
+                                              ? glasserAccent.opacity(0.55)
+                                              : Color.primary.opacity(0.08), lineWidth: 1))
                         }
+                        .buttonStyle(.plain)
                     }
                 }
+                .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             }
 
             Section(header: HeaderLabel(text: "Appearance", icon: "circle.lefthalf.filled"),
-                    footer: Text("Blur, Transparency and Background Dimming apply to every included element unless that element has Custom settings. 100% Transparency is Apple's stock glass; lower values make it more opaque. Background Dimming adds a dark overlay. Reflections, Refraction and Borders are system-wide Liquid Glass switches.")) {
-                GlassPercentSlider(title: "Background Blur", value: $config.blur)
-                GlassPercentSlider(title: "Transparency", value: $config.transparency)
-                GlassPercentSlider(title: "Background Dimming", value: $config.dimming)
+                    footer: Text("100% transparency is stock glass; lower is more opaque. Dimming adds a dark overlay.")) {
+                GlassPercentSlider(title: "Background Blur", icon: "aqi.medium", value: $config.blur)
+                GlassPercentSlider(title: "Transparency", icon: "circle.lefthalf.filled", value: $config.transparency)
+                GlassPercentSlider(title: "Background Dimming", icon: "moon.fill", value: $config.dimming)
                 Toggle(L("Reflections"), isOn: $config.reflections)
                 Toggle(L("Glass Borders"), isOn: $config.borders)
                 Toggle(L("Refraction (Experimental)"), isOn: $config.refraction)
@@ -323,15 +341,22 @@ struct GlassControlView: View {
                 }
             }
 
-            Section(header: HeaderLabel(text: "Dock Background", icon: "dock.rectangle"),
-                    footer: Text("Independent of the Dock sliders below. Hides the Dock background and its shadow while keeping app icons visible. On iOS 26/27 the Dock uses Liquid Glass, which does not read CoreMaterial recipes — Glasser switches it to the classic blur bar for Dock changes, so respring, then tap Apply again to restyle or hide the bar.")) {
-                Toggle(L("Dock Background Disabler"), isOn: $config.dockDisabler)
+            Section(header: HeaderLabel(text: "Individual Controls", icon: "slider.horizontal.3"),
+                    footer: Text("Off leaves an element at stock. Custom gives it its own values.")) {
+                ForEach($config.elements) { $element in
+                    GlassElementEditor(element: $element, summary: summary(for: element))
+                }
             }
 
-            Section(header: HeaderLabel(text: "Individual Controls", icon: "slider.horizontal.3"),
-                    footer: Text("Turn off Apply for an element to leave it untouched (Apple's stock recipe). Custom lets one element use its own Blur, Transparency and Dimming instead of the Appearance values. Elements without a badge are supported on iOS 27. Experimental elements target recipes that are not confirmed on every iOS version.")) {
-                ForEach($config.elements) { $element in
-                    GlassElementEditor(element: $element)
+            Section(header: HeaderLabel(text: "Dock Background", icon: "dock.rectangle"),
+                    footer: Text("Hides the Dock background, icons stay visible. Dock changes need a respring, then Apply again.")) {
+                Toggle(L("Dock Background Disabler"), isOn: $config.dockDisabler)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundColor(.orange)
+                    Text(L("Known issue: on some versions the Dock background only turns grey instead of hiding."))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
             }
 
@@ -343,7 +368,26 @@ struct GlassControlView: View {
                 }
             }
         }
+        .disabled(running)
+        .listStyle(.insetGrouped)
+        .tint(glasserAccent)
         .navigationTitle("Glasser")
+        .navigationBarTitleDisplayMode(.inline)
+        .listSectionSpacing(16)
+        .safeAreaInset(edge: .bottom) { applyBar }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showLogs = true
+                } label: {
+                    Image(systemName: "terminal")
+                }
+                .accessibilityLabel(L("Logs"))
+            }
+        }
+        .sheet(isPresented: $showLogs) {
+            LogsView(logger: globallogger)
+        }
         .onAppear {
             CyanideHomeRuntime.bootstrap()
             loadConfig()
@@ -351,16 +395,122 @@ struct GlassControlView: View {
         }
     }
 
+    // MARK: Header
+
+    private var headerSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L("Liquid Glass"))
+                    .font(.system(.title, design: .serif).weight(.semibold))
+                Rectangle()
+                    .fill(glasserAccent)
+                    .frame(width: 40, height: 2)
+                Text(L("Tune Dock, Control Center and folders"))
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+            .padding(.vertical, 4)
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
+        }
+    }
+
+    // MARK: Apply bar
+
+    private var applyBar: some View {
+        VStack(spacing: 8) {
+            Text(status.isEmpty ? L("Recipes last until respring; style switches persist until reset.") : status)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .textSelection(.enabled)
+            Button {
+                apply(reset: false)
+            } label: {
+                HStack(spacing: 8) {
+                    if running { ProgressView().tint(.white) }
+                    Label(L("Apply Glass Control"), systemImage: "paintbrush")
+                        .font(.body.weight(.semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 52)
+                .foregroundColor(.white)
+                .background(glasserAccent.opacity((!mgr.rcready || running) ? 0.4 : 1))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            .disabled(!mgr.rcready || running)
+            HStack(spacing: 16) {
+                Button {
+                    apply(reset: true)
+                } label: {
+                    Label(L("Reset to Defaults"), systemImage: "arrow.counterclockwise")
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                }
+                .buttonStyle(.bordered)
+                .font(.subheadline.weight(.semibold))
+                .disabled(running || !mgr.rcready)
+                Button {
+                    mgr.respring()
+                } label: {
+                    Label(L("Respring"), systemImage: "arrow.clockwise")
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                }
+                .buttonStyle(.bordered)
+                .font(.subheadline.weight(.semibold))
+                .disabled(running || !mgr.dsready)
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+        }
+    }
+
+    /// Selected state is derived from the live config, so manual edits
+    /// clear the checkmark instead of leaving a stale preset highlighted.
+    private func isPresetActive(_ preset: GlassPresetID) -> Bool {
+        var candidate = GlassControlConfig()
+        candidate.apply(preset)
+        return candidate == config
+    }
+
+    private func summary(for element: GlassElementState) -> String {
+        if element.id == "dock" && config.dockDisabler {
+            return L("Dock background hidden below; sliders still apply to the bar")
+        }
+        guard element.included else { return L("Not applied") }
+        guard element.custom else { return L("Follows Appearance") }
+        return String(format: L("Blur %d%% · Transparency %d%% · Dimming %d%%"),
+                      Int(element.blur.rounded()), Int(element.transparency.rounded()), Int(element.dimming.rounded()))
+    }
+
     // MARK: Setup
 
     @ViewBuilder
     private var setupSection: some View {
+        if mgr.rcready {
+            Section {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundColor(.green)
+                    Text(L("Ready — SpringBoard RemoteCall is connected"))
+                        .font(.subheadline)
+                    Spacer()
+                }
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+            }
+        } else {
         Section(header: HeaderLabel(text: "Setup", icon: "bolt.fill"),
-                footer: Text("Glasser uses the ANE kernel read/write engine ported from lara-f2 to reach SpringBoard. Run the exploit, then initialize RemoteCall on SpringBoard. This is only needed once per app launch; a respring or reboot requires running it again.")) {
-            if mgr.rcready {
-                Label(L("Ready — SpringBoard RemoteCall is connected"), systemImage: "checkmark.circle.fill")
-                    .foregroundColor(.green)
-            } else {
+                footer: Text("Run the exploit, then initialize RemoteCall on SpringBoard. Needed once per launch; respring or reboot requires running it again.")) {
+            Group {
                 if mgr.dsrunning {
                     HStack {
                         Text(String(format: L("Running exploit… %d%%"), Int(mgr.dsprogress * 100)))
@@ -379,7 +529,13 @@ struct GlassControlView: View {
                         .foregroundColor(.secondary)
                 }
 
-                if !mgr.profileReady && !mgr.dsrunning && !mgr.dsready {
+                if fetchingProfile && !mgr.profileReady {
+                    HStack {
+                        Text(L("Fetching Signed Profile..."))
+                        Spacer()
+                        ProgressView()
+                    }
+                } else if !mgr.profileReady && !mgr.dsrunning && !mgr.dsready {
                     Text(L("Unsupported device or iOS build: no signed profile available"))
                         .font(.footnote)
                         .foregroundColor(.red)
@@ -409,6 +565,16 @@ struct GlassControlView: View {
                 }
                 .disabled(mgr.dsready || mgr.dsrunning || isdebugged() || !mgr.profileReady)
 
+                if mgr.dsfailed || mgr.rcfailed || profileFetchFailed {
+                    HStack(spacing: 8) {
+                        Text(L("Setup failed. Check the log for the reason."))
+                            .font(.footnote)
+                            .foregroundColor(.red)
+                        Spacer()
+                        Button(L("Logs")) { showLogs = true }
+                    }
+                }
+
                 if mgr.dsready && !mgr.rcready {
                     Button {
                         mgr.rcinit(process: "SpringBoard", migbypass: false) { success in
@@ -425,16 +591,19 @@ struct GlassControlView: View {
                 }
             }
         }
+        }
     }
 
     private func prepareProfileIfNeeded() {
         guard !mgr.profileReady, !fetchingProfile, !mgr.dsrunning, !mgr.dsready else { return }
         fetchingProfile = true
+        profileFetchFailed = false
         RemoteProfileUpdater.shared.refreshProfile { ok, _ in
             DispatchQueue.main.async {
                 offsets_init()
                 mgr.profileReady = lara_profile_ready()
                 fetchingProfile = false
+                profileFetchFailed = !ok && !mgr.profileReady
                 print("[profileui] fetch result=\(ok ? 1 : 0) ready=\(mgr.profileReady ? 1 : 0)")
                 fflush(stdout)
             }
@@ -451,70 +620,115 @@ struct GlassControlView: View {
 
     private func apply(reset: Bool) {
         guard !running else { return }
+        guard mgr.rcready else {
+            status = L("Not ready — finish Setup first.")
+            return
+        }
         running = true
+        applyGeneration += 1
+        let generation = applyGeneration
         status = L("Applying Glass Control…")
 
+        // The bridge reads the saved config, so stage the target there, but
+        // keep the on-screen config untouched until success; on failure the
+        // previously saved config is restored.
+        let target = reset ? GlassControlConfig() : config
+        let previousSaved = UserDefaults.standard.dictionary(forKey: glassControlConfigKey)
         if reset {
-            config = GlassControlConfig()
             UserDefaults.standard.removeObject(forKey: glassControlConfigKey)
         } else {
-            UserDefaults.standard.set(config.dictionary(), forKey: glassControlConfigKey)
+            UserDefaults.standard.set(target.dictionary(), forKey: glassControlConfigKey)
         }
         UserDefaults.standard.synchronize()
 
-        let changes = config.globalPreferenceChanges()
-        let needsDockBar = config.dockNeedsClassicBar
+        let changes = target.globalPreferenceChanges()
+        let glassKeys = Array(changes.keys)
+        let needsDockBar = target.dockNeedsClassicBar
         let resetFlag = reset
         let mgrRef = mgr
-        let currentConfig = config
+        let showDockHint = needsDockBar && !dockClassicHintShown
+
+        // Watchdog: never leave the page locked in "running".
+        watchdog?.cancel()
+        let item = DispatchWorkItem {
+            guard self.running, self.applyGeneration == generation else { return }
+            self.running = false
+            self.status = L("Apply timed out. Check logs; the result may still land.")
+        }
+        watchdog = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: item)
 
         DispatchQueue.global(qos: .userInitiated).async {
             let store = PreferenceStore.shared
-            // On iOS 27 SpringBoard reads the SB* Glass switches from
-            // .GlobalPreferences; the com.apple.springboard plist is not
-            // writable there. Older releases also mirror SB* keys.
-            let globalResult = store.write(changes: changes, to: .globalPreferences, mgr: mgrRef, saveOriginals: !resetFlag)
-            if globalResult.ok {
-                // Drop cfprefsd's cached copy so it does not write stale
-                // values back over the file after a respring.
-                lara_flush_cfprefsd()
+            // Mirror to both domains like the autorun path: iOS 27 reads
+            // the SB* switches from .GlobalPreferences, older releases and
+            // the Dock classic-bar switch also consult com.apple.springboard.
+            // Each write read-back verifies inside PreferenceStore.
+            let prefsResult: PreferenceWriteResult
+            if resetFlag {
+                let restored = store.restore(keys: glassKeys,
+                                             domains: [.globalPreferences, .springboard],
+                                             mgr: mgrRef)
+                prefsResult = PreferenceWriteResult(ok: restored.ok, message: restored.message)
+            } else {
+                let global = store.write(changes: changes, to: .globalPreferences, mgr: mgrRef, saveOriginals: true)
+                let springboard = store.write(changes: changes, to: .springboard, mgr: mgrRef, saveOriginals: true)
+                prefsResult = PreferenceWriteResult(
+                    ok: global.ok && springboard.ok,
+                    message: [global, springboard].filter { !$0.ok }.map(\.message).joined(separator: "; "))
             }
-            let prefsOK = globalResult.ok
-            let prefsNote = globalResult.ok ? "" : globalResult.message
+            if prefsResult.ok {
+                lara_flush_cfprefsd()
+                store.flushPreferencesDaemon(for: .globalPreferences)
+                store.flushPreferencesDaemon(for: .springboard)
+            }
 
             DispatchQueue.main.async {
+                var bridgeWhy = ""
                 CyanideHomeRuntime.runSpringBoard(mgrRef, name: "Glass Control") {
                     var why = [CChar](repeating: 0, count: 512)
                     let ok = ch_glass_apply_saved(&why, why.count)
-                    if !ok {
-                        let msg = String(cString: why)
-                        if !msg.isEmpty {
-                            DispatchQueue.main.async {
-                                self.status = msg
-                                self.running = false
-                            }
-                        }
-                    }
+                    if !ok { bridgeWhy = String(cString: why) }
                     return ok
                 } completion: { ok in
+                    // Single exit point: status is always written here.
+                    guard generation == self.applyGeneration else { return }
+                    self.watchdog?.cancel()
                     self.running = false
-                    guard ok else {
-                        if !prefsOK {
-                            self.status = L("Preferences: ") + prefsNote
+                    if ok {
+                        self.config = target
+                        if resetFlag {
+                            UserDefaults.standard.removeObject(forKey: glassControlConfigKey)
+                            UserDefaults.standard.synchronize()
+                            self.dockClassicHintShown = false
                         }
-                        return
-                    }
-                    if resetFlag {
-                        self.status = L("Glass Control reset to Apple's defaults. Respring if anything still looks changed.")
-                    } else {
-                        var msg = L("Glass Control applied.")
-                        if !prefsOK {
-                            msg += " " + L("Preferences: ") + prefsNote
-                        }
-                        if needsDockBar {
+                        var msg = resetFlag
+                            ? L("Glass Control reset to Apple's defaults. Respring if anything still looks changed.")
+                            : L("Glass Control applied.")
+                        msg += " " + (prefsResult.ok
+                            ? L("Preferences written and verified.")
+                            : L("Preferences: ") + prefsResult.message)
+                        if showDockHint {
+                            self.dockClassicHintShown = true
                             msg += " " + L("Dock: respring to load the classic blur bar, then tap Apply again.")
-                        } else if currentConfig.reflections == false || currentConfig.refraction == false || currentConfig.borders == false {
+                        } else if target.reflections == false || target.refraction == false || target.borders == false {
                             msg += " " + L("Respring to refresh the system-wide Glass style switches.")
+                        }
+                        self.status = msg
+                    } else {
+                        // Roll the staged config back; on-screen config was
+                        // never changed.
+                        if let previousSaved {
+                            UserDefaults.standard.set(previousSaved, forKey: glassControlConfigKey)
+                        } else {
+                            UserDefaults.standard.removeObject(forKey: glassControlConfigKey)
+                        }
+                        UserDefaults.standard.synchronize()
+                        var msg = bridgeWhy.isEmpty ? L("Apply failed. Check logs.") : bridgeWhy
+                        if !prefsResult.ok {
+                            msg += " " + L("Preferences: ") + prefsResult.message
+                        } else {
+                            msg += " " + L("Preferences were written; recipes were not applied.")
                         }
                         self.status = msg
                     }
@@ -522,51 +736,46 @@ struct GlassControlView: View {
             }
         }
     }
+
 }
 
 // MARK: - Controls
 
 private struct GlassPercentSlider: View {
     let title: String
+    var icon: String = ""
     @Binding var value: Double
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
+            HStack(spacing: 8) {
+                if !icon.isEmpty {
+                    Image(systemName: icon)
+                        .font(.subheadline)
+                        .frame(width: 20)
+                        .foregroundColor(glasserAccent)
+                }
                 Text(L(title))
+                    .font(.subheadline)
                 Spacer()
                 Text("\(Int(value.rounded()))%")
+                    .font(.subheadline)
                     .monospacedDigit()
                     .foregroundColor(.secondary)
+                    .frame(width: 48, alignment: .trailing)
             }
             Slider(value: $value, in: 0...100, step: 1)
         }
+        .padding(.vertical, 2)
     }
 }
 
 private struct GlassElementEditor: View {
     @Binding var element: GlassElementState
+    let summary: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: element.icon)
-                    .frame(width: 24)
-                    .foregroundColor(.accentColor)
-                Text(L(element.title))
-                    .font(.headline)
-                Spacer()
-                if element.experimental {
-                    Text(L("EXPERIMENTAL"))
-                        .font(.caption2)
-                        .fontWeight(.semibold)
-                        .foregroundColor(.orange)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.12))
-                        .clipShape(Capsule())
-                }
-            }
+        DisclosureGroup {
             Toggle(L("Apply"), isOn: $element.included)
             if element.included {
                 Toggle(L("Custom settings"), isOn: $element.custom)
@@ -576,8 +785,33 @@ private struct GlassElementEditor: View {
                     GlassPercentSlider(title: "Dimming", value: $element.dimming)
                 }
             }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: element.icon)
+                    .frame(width: 24)
+                    .foregroundColor(glasserAccent)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(L(element.title))
+                            .font(.headline)
+                        if element.experimental {
+                            Text(L("EXPERIMENTAL"))
+                                .font(.caption2)
+                                .fontWeight(.semibold)
+                                .foregroundColor(.orange)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.orange.opacity(0.12))
+                                .clipShape(Capsule())
+                        }
+                    }
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.vertical, 4)
         }
-        .padding(.vertical, 2)
     }
 }
 
@@ -585,98 +819,128 @@ private struct GlassElementEditor: View {
 
 private struct GlassLivePreview: View {
     let config: GlassControlConfig
+    @Environment(\.colorScheme) private var colorScheme
 
-    private let iconColors: [Color] = [.yellow, .blue, .green, .orange]
+    // Muted warm icon colors, no saturated clash.
+    private let iconColors: [Color] = [
+        Color(red: 0.851, green: 0.467, blue: 0.341),
+        Color(red: 0.780, green: 0.659, blue: 0.478),
+        Color(red: 0.545, green: 0.616, blue: 0.522),
+        Color(red: 0.478, green: 0.545, blue: 0.616),
+    ]
+    private let dockIcons = ["phone.fill", "safari.fill", "message.fill", "music.note"]
 
     var body: some View {
         let panel = config.effective("ccBackground")
         let dock = config.effective("dock")
-        let panelWhite = (1 - panel.transparency / 100) * 0.55
+        let panelWhite = (1 - panel.transparency / 100) * 0.85
         let panelDim = panel.dimming / 100 * 0.6
-        let dockWhite = (1 - dock.transparency / 100) * 0.55
+        let dockWhite = (1 - dock.transparency / 100) * 0.85
         let dockDim = dock.dimming / 100 * 0.6
+        let dark = colorScheme == .dark
 
         return ZStack {
-            LinearGradient(colors: [.purple, .blue, .cyan, .orange],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
-            Circle().fill(Color.yellow.opacity(0.9)).frame(width: 110).offset(x: -110, y: -55)
-            Circle().fill(Color.pink.opacity(0.9)).frame(width: 90).offset(x: 105, y: -60)
-            Circle().fill(Color.green.opacity(0.9)).frame(width: 80).offset(x: 15, y: 5)
-            Circle().fill(Color.white.opacity(0.7)).frame(width: 60).offset(x: -60, y: 55)
+            LinearGradient(
+                colors: dark
+                    ? [Color(red: 0.165, green: 0.129, blue: 0.110),
+                       Color(red: 0.090, green: 0.075, blue: 0.063)]
+                    : [Color(red: 0.957, green: 0.918, blue: 0.859),
+                       Color(red: 0.875, green: 0.796, blue: 0.698)],
+                startPoint: .topLeading, endPoint: .bottomTrailing)
+            LinearGradient(
+                colors: [glasserAccent.opacity(dark ? 0.30 : 0.20), .clear],
+                startPoint: .topTrailing, endPoint: .center)
+            orangeLines(dark: dark)
 
             VStack(spacing: 12) {
-                // Control Center mock panel
-                ZStack {
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .fill(.ultraThinMaterial)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                .fill(Color.white.opacity(panelWhite))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                .fill(Color.black.opacity(panelDim))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                .strokeBorder(config.borders ? Color.white.opacity(0.5) : Color.clear,
-                                              lineWidth: 1)
-                        )
-                        .overlay(
-                            config.reflections
-                                ? LinearGradient(colors: [.white.opacity(0.4), .clear, .white.opacity(0.1)],
-                                                 startPoint: .topLeading, endPoint: .bottomTrailing)
-                                    .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-                                : nil
-                        )
-                    VStack(spacing: 8) {
-                        HStack(spacing: 8) {
-                            miniButton("wifi")
-                            miniButton("antenna.radiowaves.left.and.right")
-                            miniButton("moon.fill")
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L("Control Center"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(dark ? .white.opacity(0.75) : .black.opacity(0.70))
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .fill(.ultraThinMaterial)
+                            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                .fill(Color.white.opacity(panelWhite)))
+                            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                .fill(Color.black.opacity(panelDim)))
+                            .overlay(
+                                config.reflections
+                                    ? LinearGradient(colors: [.white.opacity(0.32), .clear,
+                                                              glasserAccent.opacity(0.10)],
+                                                     startPoint: .topLeading, endPoint: .bottomTrailing)
+                                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                                    : nil
+                            )
+                            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                .strokeBorder(config.borders
+                                              ? LinearGradient(colors: [.white.opacity(0.65),
+                                                                        .white.opacity(0.12)],
+                                                               startPoint: .topLeading,
+                                                               endPoint: .bottomTrailing)
+                                              : LinearGradient(colors: [.clear], startPoint: .top,
+                                                               endPoint: .bottom),
+                                              lineWidth: 1))
+                        HStack(spacing: 16) {
+                            VStack(spacing: 8) {
+                                HStack(spacing: 8) {
+                                    miniButton("wifi", active: true, dark: dark)
+                                    miniButton("antenna.radiowaves.left.and.right", dark: dark)
+                                }
+                                HStack(spacing: 8) {
+                                    miniButton("moon.fill", dark: dark)
+                                    miniButton("airplane", dark: dark)
+                                }
+                            }
+                            Spacer()
+                            pillSlider("sun.max.fill", fill: 0.7, dark: dark)
+                            pillSlider("speaker.wave.2.fill", fill: 0.45, dark: dark)
                         }
-                        HStack(spacing: 8) {
-                            miniButton("sun.max.fill")
-                            miniButton("speaker.wave.2.fill")
-                        }
+                        .padding(16)
+                        .blur(radius: panel.blur / 100 * 2)
                     }
-                    .padding(12)
+                    .frame(height: 104)
                 }
-                .frame(height: 98)
 
-                // Dock mock
-                HStack(spacing: 14) {
+                HStack(spacing: 16) {
                     ForEach(0..<4, id: \.self) { i in
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(iconColors[i])
-                            .frame(width: 40, height: 40)
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(LinearGradient(colors: [iconColors[i],
+                                                              iconColors[i].opacity(0.72)],
+                                                     startPoint: .top, endPoint: .bottom))
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(LinearGradient(colors: [.white.opacity(0.35), .clear],
+                                                     startPoint: .top, endPoint: .center))
+                            Image(systemName: dockIcons[i])
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(.white)
+                        }
+                        .frame(width: 44, height: 44)
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.25), lineWidth: 0.5))
+                        .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
+                .blur(radius: config.dockDisabler ? 0 : dock.blur / 100 * 1.5)
                 .background {
                     if !config.dockDisabler {
                         RoundedRectangle(cornerRadius: 22, style: .continuous)
                             .fill(.ultraThinMaterial)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                    .fill(Color.white.opacity(dockWhite))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                    .fill(Color.black.opacity(dockDim))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                    .strokeBorder(config.borders ? Color.white.opacity(0.45) : Color.clear,
-                                                  lineWidth: 1)
-                            )
-                            .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                .fill(Color.white.opacity(dockWhite)))
+                            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                .fill(Color.black.opacity(dockDim)))
+                            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                .strokeBorder(config.borders ? Color.white.opacity(0.45) : Color.clear,
+                                              lineWidth: 1))
+                            .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
                     }
                 }
-                .frame(maxWidth: .infinity)
             }
-            .padding(14)
+            .padding(16)
         }
         .frame(height: 196)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -687,12 +951,58 @@ private struct GlassLivePreview: View {
         .accessibilityLabel(L("Glass Control preview"))
     }
 
-    private func miniButton(_ systemName: String) -> some View {
+    /// Restrained static orange-line accent, a few thin curves only.
+    private func orangeLines(dark: Bool) -> some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            ZStack {
+                ForEach(0..<3, id: \.self) { i in
+                    Path { path in
+                        let y = h * (0.10 + 0.09 * CGFloat(i))
+                        path.move(to: CGPoint(x: w * 0.55, y: y + 24))
+                        path.addQuadCurve(to: CGPoint(x: w + 8, y: y - 16),
+                                          control: CGPoint(x: w * 0.82, y: y + 28))
+                    }
+                    .stroke(glasserAccent.opacity(dark ? 0.38 - 0.10 * Double(i)
+                                                       : 0.30 - 0.08 * Double(i)),
+                            lineWidth: 1.5)
+                }
+                Path { path in
+                    path.move(to: CGPoint(x: -8, y: h * 0.92))
+                    path.addQuadCurve(to: CGPoint(x: w * 0.38, y: h * 0.78),
+                                      control: CGPoint(x: w * 0.16, y: h * 0.98))
+                }
+                .stroke(glasserAccent.opacity(dark ? 0.22 : 0.18), lineWidth: 1.5)
+            }
+        }
+    }
+
+    private func miniButton(_ systemName: String, active: Bool = false, dark: Bool) -> some View {
         Image(systemName: systemName)
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundColor(.white)
-            .frame(width: 34, height: 34)
-            .background(Color.white.opacity(0.16))
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundColor(active || dark ? .white : .black.opacity(0.72))
+            .frame(width: 40, height: 40)
+            .background(active ? glasserAccent
+                               : (dark ? Color.white.opacity(0.16) : Color.black.opacity(0.08)))
             .clipShape(Circle())
+            .overlay(Circle().strokeBorder(Color.white.opacity(dark ? 0.18 : 0.35),
+                                           lineWidth: 0.5))
+    }
+
+    private func pillSlider(_ systemName: String, fill: Double, dark: Bool) -> some View {
+        ZStack(alignment: .bottom) {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(dark ? Color.white.opacity(0.14) : Color.black.opacity(0.07))
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(dark ? Color.white.opacity(0.30) : Color.white.opacity(0.55))
+                .frame(height: 88 * fill)
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(dark ? .white : .black.opacity(0.72))
+                .padding(.bottom, 8)
+        }
+        .frame(width: 36, height: 88)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }

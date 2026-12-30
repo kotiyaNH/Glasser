@@ -49,7 +49,7 @@ struct CreditsView: View {
                 LinkCreditCell(name: "leminlimez", description: "Various Cowabunga Tweaks", url: "https://github.com/leminlimez") {
                     LinkCreditIcon(url: "https://github.com/leminlimez.png")
                 }
-                LinkCreditCell(name: "kolbicz", description: "Cyanide tweak ports (AGPL-3.0)", url: "https://github.com/kolbicz/Cyanide") {
+                LinkCreditCell(name: "kolbicz", description: "Cyanide tweak ports and Cyanide-terminus Beta 5 preview (AGPL-3.0)", url: "https://github.com/kolbicz/Cyanide") {
                     LinkCreditIcon(url: "https://github.com/kolbicz.png")
                 }
                 LinkCreditCell(name: "d1y", description: "cyanide-ios adaptations (StatBar, NSBar, NiceBar, SnowBoard, LiveWP)", url: "https://github.com/d1y/cyanide-ios") {
@@ -124,9 +124,6 @@ struct CreditsView: View {
                 LinkCreditCell(name: "Zword", description: "Reverse-engineering tooling (Terminus credits)", url: "https://github.com/sai2fast/zword") {
                     LinkCreditIcon(url: "https://github.com/sai2fast.png")
                 }
-                LinkCreditCell(name: "kolbicz", description: "Cyanide-terminus Beta 5 preview — Terminus core integration, 42-bit MTE/socket/RemoteCall fixes (AGPL-3.0)", url: "https://github.com/kolbicz/Cyanide-terminus") {
-                    LinkCreditIcon(url: "https://github.com/kolbicz.png")
-                }
                 LinkCreditCell(name: "Alfie CG", description: "libgrabkernel2 (Terminus/Cyanide credits)", url: "https://github.com/alfiecg24") {
                     LinkCreditIcon(url: "https://github.com/alfiecg24.png")
                 }
@@ -139,7 +136,7 @@ struct CreditsView: View {
                         .foregroundColor(.secondary)
                 }
             }
-        .navigationTitle("Credits")
+        .navigationTitle(L("Credits"))
     }
 }
 
