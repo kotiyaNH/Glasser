@@ -23,6 +23,18 @@ import SwiftUI
 
 private let glassControlConfigKey = "GlasserGlassControlConfig"
 
+// listSectionSpacing is iOS 17+; the app target deploys to iOS 16.
+private extension View {
+    @ViewBuilder
+    func glasserListSectionSpacing() -> some View {
+        if #available(iOS 17.0, *) {
+            self.listSectionSpacing(16)
+        } else {
+            self
+        }
+    }
+}
+
 // MARK: - Model
 
 struct GlassElementState: Identifiable, Equatable {
@@ -373,7 +385,7 @@ struct GlassControlView: View {
         .tint(glasserAccent)
         .navigationTitle("Glasser")
         .navigationBarTitleDisplayMode(.inline)
-        .listSectionSpacing(16)
+        .glasserListSectionSpacing()
         .safeAreaInset(edge: .bottom) { applyBar }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
